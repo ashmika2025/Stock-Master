@@ -1,28 +1,12 @@
 const mongoose = require('mongoose');
 
-// Global variable to cache the mongoose connection
-let cachedDb = null;
-
-const connectDB = async () => {
-    if (cachedDb) {
-        console.log('Using cached MongoDB connection');
-        return cachedDb;
-    }
-
-    try {
-        const uri = process.env.MONGO_URI || 'mongodb+srv://ashmikadilshan90:ashmika2003@cluster0.n6nwksz.mongodb.net/?appName=Cluster0';
-        const db = await mongoose.connect(uri, {
-            serverSelectionTimeoutMS: 5000 // Tweak timeout down so Serverless fails faster instead of hanging
-        });
-        
-        cachedDb = db;
-        console.log('Connected to MongoDB database');
-        return db;
-    } catch (err) {
-        console.error('Error connecting to MongoDB:', err.message);
-        throw err; // don't process.exit(1) in serverless!
-    }
-};
+async function connectDB() {
+    if (mongoose.connection.readyState === 1) return mongoose;
+    const uri = process.env.MONGO_URI;
+    if (!uri) throw new Error('Set MONGO_URI');
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
+    return mongoose;
+}
 
 // -- SCHEMAS --
 
@@ -64,31 +48,4 @@ const User = mongoose.model('User', UserSchema);
 const Product = mongoose.model('Product', ProductSchema);
 const Invoice = mongoose.model('Invoice', InvoiceSchema);
 
-// Create default admin user
-const initializeDatabase = async () => {
-    try {
-        const adminExists = await User.findOne({ email: 'Admin' });
-        if (!adminExists) {
-            await User.create({
-                email: 'Admin',
-                password: 'ashmika2003',
-                business_name: 'Admin Portal',
-                role: 'admin'
-            });
-            console.log('Admin user created.');
-        } else if (adminExists.role !== 'admin') {
-            await User.updateOne({ email: 'Admin' }, { role: 'admin' });
-            console.log('Admin role updated for existing admin user.');
-        }
-    } catch (err) {
-        console.error('Error initializing default user:', err.message);
-    }
-};
-
-module.exports = {
-    connectDB,
-    initializeDatabase,
-    User,
-    Product,
-    Invoice
-};
+module.exports = { connectDB, User, Product, Invoice };
