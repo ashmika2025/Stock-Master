@@ -1,17 +1,14 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const { connectDB, initializeDatabase, User, Product, Invoice } = require('./database');
+const { connectDB, User, Product, Invoice } = require('./database');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Connect to MongoDB when running locally
-if (process.env.NODE_ENV !== 'production') {
-    connectDB().then(() => {
-        initializeDatabase();
-    });
-}
+if (require.main === module) connectDB().catch(() => process.exit(1));
 
 // Middleware
 app.use(cors());
@@ -20,43 +17,81 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // ==== AUTH API ====
 
+const { randomBytes, createHmac, timingSafeEqual, scrypt } = require('node:crypto');
+const derive = require('node:util').promisify(scrypt);
+const sessionKey = process.env.SESSION_SECRET;
+if (!sessionKey || sessionKey.length < 32) throw new Error('Set SESSION_SECRET');
+
+function equal(a, b) {
+    const left = Buffer.from(a);
+    const right = Buffer.from(b);
+    return left.length === right.length && timingSafeEqual(left, right);
+}
+
+async function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+    const key = await derive(password, salt, 64, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 });
+    return 'scrypt$' + salt + '$' + key.toString('hex');
+}
+
+function sign(value) {
+    return createHmac('sha256', sessionKey).update(value).digest('base64url');
+}
+
+function issueSession(user) {
+    const payload = user._id.toString() + '.' + (Date.now() + 12 * 3600000);
+    return { token: payload + '.' + sign(payload), business_name: user.business_name, role: user.role };
+}
+
+function sessionId(token) {
+    const parts = token.split('.');
+    const [id, expiry, signature] = parts;
+    if (parts.length !== 3 || !/^[a-f0-9]{24}$/.test(id) ||
+        !/^\d{13}$/.test(expiry) || Number(expiry) <= Date.now() ||
+        !equal(sign(id + '.' + expiry), signature)) return null;
+    return id;
+}
+
+const valid = value => typeof value === 'string' && value.trim() && value.length <= 1024;
+const invalid = res => res.status(401).json({ error: 'Invalid credentials' });
+const unavailable = res => res.status(503).json({ error: 'Account service unavailable' });
+
 app.post('/api/auth/register', async (req, res) => {
-    const { email, password, business_name, whatsapp_number } = req.body;
-    if (!email || !password || !business_name || !whatsapp_number) {
-        return res.status(400).json({ error: 'Missing required fields' });
+    const { email, password, business_name, whatsapp_number } = req.body || {};
+    if (![email, password, business_name, whatsapp_number].every(valid) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
+        return res.status(400).json({ error: 'Complete all fields with a valid email and a password of at least 8 characters.' });
     }
-    
     try {
-        const existingUser = await User.findOne({ email });
-        if (existingUser) {
-            return res.status(400).json({ error: 'User already exists' });
-        }
-        
-        const user = await User.create({ email, password, business_name, whatsapp_number });
-        res.status(201).json({ 
-            token: user._id.toString(), 
-            business_name: user.business_name, 
-            role: user.role 
-        });
+        const user = await User.create({ email, password: await hashPassword(password),
+            business_name: business_name.trim(), whatsapp_number: whatsapp_number.trim() });
+        return res.status(201).json(issueSession(user));
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        if (err.code === 11000) return res.status(409).json({ error: 'User already exists' });
+        return unavailable(res);
     }
 });
 
 app.post('/api/auth/login', async (req, res) => {
-    const { email, password } = req.body;
-    if (!email || !password) {
-        return res.status(400).json({ error: 'Missing required fields' });
-    }
-
+    const { email, password } = req.body || {};
+    if (!valid(email) || !valid(password)) return invalid(res);
     try {
-        const user = await User.findOne({ email, password });
-        if (!user) {
-            return res.status(401).json({ error: 'Invalid credentials' });
+        const user = await User.findOne({ email });
+        if (!user) return invalid(res);
+        if (user.role === 'admin') {
+            const secret = process.env.ADMIN_PASSWORD;
+            if (email !== 'Admin' || !secret || secret.length < 16 || !equal(password, secret)) return invalid(res);
+        } else if (/^scrypt\$[a-f0-9]{32}\$[a-f0-9]{128}$/.test(user.password)) {
+            const hash = await hashPassword(password, user.password.split('$')[1]);
+            if (!equal(hash, user.password)) return invalid(res);
+        } else {
+            // Upgrade legacy records only after the user proves ownership.
+            if (!equal(password, user.password)) return invalid(res);
+            await User.updateOne({ _id: user._id, password: user.password },
+                { $set: { password: await hashPassword(password) } });
         }
-        res.json({ token: user._id.toString(), business_name: user.business_name, role: user.role });
-    } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.json(issueSession(user));
+    } catch {
+        return unavailable(res);
     }
 });
 
@@ -69,7 +104,9 @@ const authMiddleware = async (req, res, next) => {
     if (!token) return res.status(401).json({ error: 'Unauthorized' });
     
     try {
-        const user = await User.findById(token);
+        const id = sessionId(token);
+        if (!id) return invalid(res);
+        const user = await User.findById(id);
         if (!user) return res.status(401).json({ error: 'Unauthorized' });
         req.user = user;
         next();
@@ -106,7 +143,7 @@ app.get('/api/admin/users', adminMiddleware, async (req, res) => {
         }));
         res.json(mappedUsers);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -121,7 +158,7 @@ app.put('/api/admin/users/:id', adminMiddleware, async (req, res) => {
         if (!user) return res.status(404).json({ error: 'User not found' });
         res.json({ message: 'User updated successfully' });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -137,7 +174,7 @@ app.delete('/api/admin/users/:id', adminMiddleware, async (req, res) => {
         
         res.json({ message: 'User and all associated data deleted successfully' });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -174,7 +211,7 @@ app.get('/api/dashboard', async (req, res) => {
             lowStockProducts
         });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -196,7 +233,7 @@ app.get('/api/dashboard/low-stock', async (req, res) => {
         
         res.json(mappedProducts);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -221,7 +258,7 @@ app.get('/api/products', async (req, res) => {
         
         res.json(mappedProducts);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -241,7 +278,7 @@ app.post('/api/products', async (req, res) => {
         });
         res.status(201).json({ id: product._id.toString(), name, quantity, price, image });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -257,7 +294,7 @@ app.put('/api/products/:id', async (req, res) => {
         if (!product) return res.status(404).json({ error: 'Product not found' });
         res.json({ message: 'Product updated successfully' });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -268,7 +305,7 @@ app.delete('/api/products/:id', async (req, res) => {
         if (!product) return res.status(404).json({ error: 'Product not found' });
         res.json({ message: 'Product deleted successfully' });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -301,7 +338,7 @@ app.get('/api/invoices', async (req, res) => {
         
         res.json(mappedInvoices);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -327,7 +364,7 @@ app.get('/api/invoices/:id', async (req, res) => {
         };
         res.json(response);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -382,7 +419,7 @@ app.post('/api/invoices', async (req, res) => {
             }
         });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -403,7 +440,7 @@ app.delete('/api/invoices/:id', async (req, res) => {
         }
         res.json({ message: 'Invoice deleted successfully. Inventory restocked.' });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -420,7 +457,7 @@ app.get('/api/reports/sales', async (req, res) => {
         ]);
         res.json(result);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -440,7 +477,7 @@ app.get('/api/reports/product-sales', async (req, res) => {
         ]);
         res.json(result);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -451,7 +488,7 @@ app.post('/api/marketplace/enable', async (req, res) => {
         await User.findByIdAndUpdate(req.user._id, { marketplace_enabled: true });
         res.json({ message: 'Marketplace enabled successfully' });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -478,7 +515,7 @@ app.get('/api/public/store/:business_name', async (req, res) => {
             products: mappedProducts
         });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -488,7 +525,7 @@ app.get('/:business_name', (req, res) => {
 });
 
 // Export app for Vercel, listen for local development
-if (process.env.NODE_ENV !== 'production') {
+if (require.main === module) {
     app.listen(PORT, () => {
         console.log(`Server is running on http://localhost:${PORT}`);
     });
