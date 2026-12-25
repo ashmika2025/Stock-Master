@@ -21,6 +21,17 @@ document.getElementById('switch-to-login').addEventListener('click', () => {
     document.getElementById('auth-subtitle').textContent = "Login to your account";
 });
 
+async function readAuthResponse(res) {
+    const data = await res.json().catch(() => null);
+    if (!res.ok || typeof data?.token !== 'string' || !data.token) {
+        if (!res.ok && res.status < 500 && typeof data?.error === 'string') {
+            throw new Error(data.error);
+        }
+        throw new Error('Account service unavailable (HTTP ' + res.status + '). Please try again shortly.');
+    }
+    return data;
+}
+
 loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const email = document.getElementById('login-email').value;
@@ -32,8 +43,7 @@ loginForm.addEventListener('submit', async (e) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email, password })
         });
-        const data = await res.json();
-        if(!res.ok) throw new Error(data.error || 'Login failed');
+        const data = await readAuthResponse(res);
         
         loginSuccess(data.token, data.business_name, data.role);
     } catch(err) { alert(err.message); }
@@ -52,8 +62,7 @@ registerForm.addEventListener('submit', async (e) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email, password, business_name, whatsapp_number })
         });
-        const data = await res.json();
-        if(!res.ok) throw new Error(data.error || 'Registration failed');
+        const data = await readAuthResponse(res);
         
         loginSuccess(data.token, data.business_name, data.role);
     } catch(err) { alert(err.message); }
